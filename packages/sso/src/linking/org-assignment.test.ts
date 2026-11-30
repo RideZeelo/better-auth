@@ -29,6 +29,8 @@ const createTestContext = (domainVerificationEnabled = true) => {
 			userId: string;
 			role: string;
 			createdAt: Date;
+			customField?: string;
+			memberDepartment?: string;
 		}[],
 		invitation: [] as {
 			id: string;
@@ -65,7 +67,16 @@ const createTestContext = (domainVerificationEnabled = true) => {
 						}
 					: {},
 			),
-			organization(),
+			organization({
+				schema: {
+					member: {
+						additionalFields: {
+							customField: { type: "string", required: false },
+							memberDepartment: { type: "string", required: false },
+						},
+					},
+				},
+			}),
 		],
 	});
 
@@ -663,6 +674,129 @@ describe("assignOrganizationByDomain", () => {
 			}),
 		).rejects.toThrow("provider lookup failed");
 	});
+
+	it("passes empty attributes to domain-only provisioning hooks", async () => {
+		const { data, createContext } = createTestContext();
+
+		const org = createOrg();
+		data.organization.push(org);
+		data.ssoProvider.push(
+			createProvider({ domainVerified: true, organizationId: org.id }),
+		);
+
+		const user = createUser({ name: "Alice Smith" });
+		data.user.push(user);
+
+		const getRoleSpy = vi.fn(async () => "member");
+		const getMemberDataSpy = vi.fn(
+			async ({
+				user,
+				userInfo,
+				attributes,
+				organization,
+				defaultData,
+			}: {
+				user: User & Record<string, any>;
+				organization: Record<string, any>;
+				defaultData: Record<string, any>;
+				userInfo: Record<string, unknown>;
+				attributes: Record<string, string | string[]>;
+			}) => {
+				expect(userInfo).toEqual({});
+				expect(attributes).toEqual({});
+				return {
+					...defaultData,
+					customField: "custom-value",
+					memberName: user.name,
+					orgName: organization.name,
+				};
+			},
+		);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+		await assignOrganizationByDomain(ctx, {
+			user,
+			domainVerification: { enabled: true },
+			provisioningOptions: {
+				getRole: getRoleSpy,
+				getMemberData: getMemberDataSpy,
+			},
+		});
+
+		expect(getMemberDataSpy).toHaveBeenCalledTimes(1);
+		expect(getRoleSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ userInfo: {}, attributes: {} }),
+		);
+		const callArgs = getMemberDataSpy.mock.calls[0]?.[0];
+		expect(callArgs?.user.id).toBe(user.id);
+		expect(callArgs?.user.name).toBe("Alice Smith");
+		expect(callArgs?.organization.id).toBe(org.id);
+		expect(callArgs?.organization.name).toBe("Test Org");
+		expect(callArgs?.defaultData.organizationId).toBe(org.id);
+		expect(callArgs?.defaultData.userId).toBe(user.id);
+		expect(callArgs?.defaultData.role).toBe("member");
+
+		const members = data.member.filter((m) => m.userId === user.id);
+		expect(members).toHaveLength(1);
+		expect(members[0]?.organizationId).toBe(org.id);
+	});
+	it("should use default data when getMemberData returns undefined", async () => {
+		const { data, createContext } = createTestContext();
+
+		const org = createOrg();
+		data.organization.push(org);
+		data.ssoProvider.push(
+			createProvider({ domainVerified: true, organizationId: org.id }),
+		);
+
+		const user = createUser();
+		data.user.push(user);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+		await assignOrganizationByDomain(ctx, {
+			user,
+			domainVerification: { enabled: true },
+			provisioningOptions: {
+				getMemberData: async () => {
+					return undefined;
+				},
+			},
+		});
+
+		const members = data.member.filter((m) => m.userId === user.id);
+		expect(members).toHaveLength(1);
+		expect(members[0]?.organizationId).toBe(org.id);
+		expect(members[0]?.role).toBe("member");
+	});
+
+	it("should respect defaultRole when using getMemberData", async () => {
+		const { data, createContext } = createTestContext();
+
+		const org = createOrg();
+		data.organization.push(org);
+		data.ssoProvider.push(
+			createProvider({ domainVerified: true, organizationId: org.id }),
+		);
+
+		const user = createUser();
+		data.user.push(user);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+		await assignOrganizationByDomain(ctx, {
+			user,
+			domainVerification: { enabled: true },
+			provisioningOptions: {
+				defaultRole: "admin",
+				getMemberData: async ({ defaultData }) => {
+					return defaultData;
+				},
+			},
+		});
+
+		const members = data.member.filter((m) => m.userId === user.id);
+		expect(members).toHaveLength(1);
+		expect(members[0]?.role).toBe("admin");
+	});
 });
 
 describe("assignOrganizationFromProvider", () => {
@@ -709,4 +843,97 @@ describe("assignOrganizationFromProvider", () => {
 			});
 		},
 	);
+
+	it("should use getMemberData hook for provider-bound provisioning", async () => {
+		const { data, createContext } = createTestContext(false);
+
+		const user = createUser();
+		const organizationRecord = createOrg({
+			name: "Enterprise",
+			slug: "enterprise",
+		});
+		const provider = {
+			...createProvider({
+				providerId: "enterprise-provider",
+				userId: "owner-1",
+			}),
+			organizationId: organizationRecord.id,
+		};
+		data.user.push(user);
+		data.organization.push(organizationRecord);
+		data.ssoProvider.push(provider);
+
+		const rawAttributes = { department: " Engineering " };
+		const getRoleSpy = vi.fn(
+			async ({
+				attributes,
+			}: {
+				attributes: Record<string, string | string[]>;
+			}) => (attributes.department === "Engineering" ? "admin" : "member"),
+		);
+		const getMemberDataSpy = vi.fn(
+			async ({
+				userInfo,
+				attributes,
+				organization,
+				defaultData,
+			}: {
+				userInfo: Record<string, unknown>;
+				attributes: Record<string, string | string[]>;
+				organization: { id: string; name: string };
+				defaultData: {
+					organizationId: string;
+					userId: string;
+					role: string;
+					createdAt: Date;
+				};
+			}) => {
+				return {
+					...defaultData,
+					department: userInfo.department,
+					memberDepartment: attributes.department,
+					organizationName: organization.name,
+				};
+			},
+		);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+		await assignOrganizationFromProvider(ctx, {
+			user,
+			provider,
+			profile: {
+				providerType: "oidc",
+				providerId: provider.providerId,
+				accountId: "enterprise-account",
+				email: user.email,
+				emailVerified: true,
+				rawAttributes,
+			},
+			provisioningOptions: {
+				getRole: getRoleSpy,
+				getMemberData: getMemberDataSpy,
+			},
+		});
+
+		expect(getMemberDataSpy).toHaveBeenCalledTimes(1);
+		const normalizedAttributes = { department: "Engineering" };
+		expect(getRoleSpy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				userInfo: rawAttributes,
+				attributes: normalizedAttributes,
+			}),
+		);
+		const callArgs = getMemberDataSpy.mock.calls[0]?.[0];
+		expect(callArgs?.userInfo).toEqual(rawAttributes);
+		expect(callArgs?.attributes).toEqual(normalizedAttributes);
+		expect(callArgs?.organization.id).toBe(organizationRecord.id);
+
+		expect(data.member).toHaveLength(1);
+		expect(data.member[0]).toMatchObject({
+			organizationId: organizationRecord.id,
+			userId: user.id,
+			role: "admin",
+			memberDepartment: "Engineering",
+		});
+	});
 });

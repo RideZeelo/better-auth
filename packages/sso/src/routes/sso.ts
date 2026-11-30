@@ -12,6 +12,7 @@ import {
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 	parseStringBoolean,
 } from "@better-auth/core/oauth2";
+import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
 import type {
@@ -81,7 +82,13 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
+import {
+	domainMatches,
+	normalizeSsoAttributes,
+	resolveSSOEmailVerified,
+	safeJsonParse,
+	validateEmailDomain,
+} from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -1697,9 +1704,35 @@ async function handleOIDCCallback(
 		);
 	}
 
-	if (!userInfo.email || !userInfo.id) {
+	if (!userInfo.id) {
 		return redirectOIDCError("invalid_provider", "missing_user_info");
 	}
+	const emailFromProvider = Boolean(userInfo.email);
+	if (!userInfo.email) {
+		const missingEmail = await resolveMissingOIDCEmail(ctx, options, {
+			providerId: provider.providerId,
+			accountId: userInfo.id,
+		});
+		if (!missingEmail) {
+			return redirectOIDCError("invalid_provider", "missing_user_info");
+		}
+		userInfo.email = missingEmail;
+	}
+	const providerDomainVerified =
+		"domainVerified" in provider && provider.domainVerified === true;
+	userInfo.emailVerified =
+		emailFromProvider &&
+		resolveSSOEmailVerified({
+			claimVerified: userInfo.emailVerified === true,
+			trustEmailOwnership:
+				options?.domainVerification?.trustEmailOwnership === true,
+			domainVerificationEnabled: options?.domainVerification?.enabled === true,
+			providerDomainVerified,
+			providerIsPersisted:
+				acceptedProviderReference.source.type === "persisted",
+			email: userInfo.email,
+			domain: provider.domain,
+		});
 	const userInfoEmail = userInfo.email;
 	const userInfoId = userInfo.id;
 	const providerUserAttributes = Object.fromEntries(
@@ -1710,9 +1743,7 @@ async function handleOIDCCallback(
 		email: userInfoEmail,
 		name: typeof userInfo.name === "string" ? userInfo.name : "",
 		image: typeof userInfo.image === "string" ? userInfo.image : undefined,
-		emailVerified: options?.trustEmailVerified
-			? userInfo.emailVerified === true
-			: false,
+		emailVerified: userInfo.emailVerified === true,
 	};
 	const accountKey = {
 		issuer:
@@ -1721,8 +1752,7 @@ async function handleOIDCCallback(
 		accountId: userInfoId,
 	};
 	const isTrustedProvider =
-		"domainVerified" in provider &&
-		(provider as { domainVerified?: boolean }).domainVerified === true &&
+		providerDomainVerified &&
 		validateEmailDomain(userInfoEmail, provider.domain);
 
 	let linked: Awaited<ReturnType<typeof handleOAuthUserInfo>>;
@@ -1856,6 +1886,7 @@ async function handleOIDCCallback(
 		await options.provisionUser({
 			user,
 			userInfo,
+			attributes: normalizeSsoAttributes(rawProfile ?? userInfo),
 			token: tokenResponse,
 			provider,
 		});
@@ -1869,7 +1900,7 @@ async function handleOIDCCallback(
 			accountId: userInfoId,
 			email: userInfoEmail,
 			emailVerified: Boolean(userInfo.emailVerified),
-			rawAttributes: userInfo,
+			rawAttributes: rawProfile ?? userInfo,
 		},
 		provider,
 		token: tokenResponse,
@@ -1915,6 +1946,38 @@ const callbackSSOEndpointConfig = {
 		},
 	},
 };
+
+/**
+ * Finds an email for an OIDC sign-in whose provider sent none. An existing
+ * account keeps its stored email, so a sign-in without an email never
+ * replaces a real address. Returns `null` when the option is off or the
+ * callback declines.
+ */
+async function resolveMissingOIDCEmail(
+	ctx: any,
+	options: SSOOptions | undefined,
+	input: { providerId: string; accountId: string },
+): Promise<string | null> {
+	const placeholderEmail = options?.placeholderEmail;
+	if (!placeholderEmail) {
+		return null;
+	}
+	const owner = await ctx.context.internalAdapter.findAccountOwnerByKey(input);
+	if (owner?.kind === "owned") {
+		return owner.user.email;
+	}
+	if (placeholderEmail === true) {
+		try {
+			return createPlaceholderEmail({
+				identifier: input.accountId,
+				namespace: `sso-${input.providerId}`,
+			});
+		} catch {
+			return null;
+		}
+	}
+	return placeholderEmail(input);
+}
 
 /**
  * Resolves an SSO provider by `providerId`, first checking `options.defaultSSO`
