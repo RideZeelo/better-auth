@@ -3122,3 +3122,187 @@ describe("SSO OIDC IDP-initiated bounce", async () => {
 		expect(res.headers.get("location")).toContain("state_not_found");
 	});
 });
+
+describe("SSO OIDC placeholder email", async () => {
+	let claims: Record<string, unknown> = {};
+
+	const userinfoHandler = (userInfoResponse: any) => {
+		userInfoResponse.body = claims;
+		userInfoResponse.statusCode = 200;
+	};
+	const beforeResponseHandler = (tokenEndpointResponse: any) => {
+		tokenEndpointResponse.body.id_token = undefined;
+	};
+
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.removeAllListeners("beforeResponse");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeResponse", beforeResponseHandler);
+		await server.start(8080, "localhost");
+	});
+
+	afterAll(async () => {
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeResponse", beforeResponseHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function instance(options: Parameters<typeof sso>[0]) {
+		const test = await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [sso(options)],
+		});
+		const authClient = createAuthClient({
+			plugins: [ssoClient()],
+			baseURL: "http://localhost:3000",
+			fetchOptions: { customFetchImpl: test.customFetchImpl },
+		});
+
+		async function register(providerId: string) {
+			const { headers } = await test.signInWithTestUser();
+			await test.auth.api.registerSSOProvider({
+				body: {
+					issuer: server.issuer.url!,
+					domain: "test.com",
+					providerId,
+					oidcConfig: {
+						clientId: "test",
+						clientSecret: "test",
+						authorizationEndpoint: `${server.issuer.url}/authorize`,
+						tokenEndpoint: `${server.issuer.url}/token`,
+						jwksEndpoint: `${server.issuer.url}/jwks`,
+						userInfoEndpoint: `${server.issuer.url}/userinfo`,
+						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+					},
+					overrideUserInfo: true,
+				},
+				headers,
+			});
+		}
+
+		async function signIn(providerId: string, providerClaims: typeof claims) {
+			claims = providerClaims;
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId,
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: test.cookieSetter(signInHeaders),
+				},
+			});
+			let location: string | null = null;
+			await betterFetch(res.url, {
+				method: "GET",
+				redirect: "manual",
+				onError(context) {
+					location = context.response.headers.get("location");
+				},
+			});
+			if (!location) throw new Error("No redirect location found");
+			const sessionHeaders = new Headers();
+			let callbackURL = "";
+			await betterFetch(location, {
+				method: "GET",
+				customFetchImpl: test.customFetchImpl,
+				headers: signInHeaders,
+				onError(context) {
+					callbackURL = context.response.headers.get("location") || "";
+					test.cookieSetter(sessionHeaders)(context);
+				},
+			});
+			const session = await authClient.getSession({
+				fetchOptions: { headers: sessionHeaders },
+			});
+			return { callbackURL, user: session.data?.user };
+		}
+
+		return { register, signIn };
+	}
+
+	it("rejects a sign-in without an email when the option is off", async () => {
+		const { register, signIn } = await instance(undefined);
+		await register("placeholder-off");
+
+		const { callbackURL, user } = await signIn("placeholder-off", {
+			sub: "no-mailbox-off",
+		});
+
+		expect(callbackURL).toContain("missing_user_info");
+		expect(user).toBeUndefined();
+	});
+
+	it("creates an unverified placeholder email under the provider namespace", async () => {
+		const { register, signIn } = await instance({ placeholderEmail: true });
+		await register("placeholder-default");
+
+		const { callbackURL, user } = await signIn("placeholder-default", {
+			sub: "no-mailbox",
+		});
+
+		expect(callbackURL).toContain("/dashboard");
+		expect(user?.email).toBe(
+			"no-mailbox@sso-placeholder-default.placeholder.invalid",
+		);
+		expect(user?.emailVerified).toBe(false);
+	});
+
+	it("uses the address the callback returns, and rejects when it returns null", async () => {
+		const placeholderEmail = vi.fn(
+			async ({ accountId }: { providerId: string; accountId: string }) =>
+				accountId === "declined" ? null : `${accountId}@acme.example`,
+		);
+		const { register, signIn } = await instance({ placeholderEmail });
+		await register("placeholder-callback");
+
+		const accepted = await signIn("placeholder-callback", {
+			sub: "callback-user",
+		});
+		const declined = await signIn("placeholder-callback", { sub: "declined" });
+
+		expect(placeholderEmail).toHaveBeenCalledWith({
+			providerId: "placeholder-callback",
+			accountId: "callback-user",
+		});
+		expect(accepted.user?.email).toBe("callback-user@acme.example");
+		expect(accepted.user?.emailVerified).toBe(false);
+		expect(declined.callbackURL).toContain("missing_user_info");
+	});
+
+	it("keeps a real email when a later sign-in has none", async () => {
+		const { register, signIn } = await instance({ placeholderEmail: true });
+		await register("placeholder-keep");
+
+		const first = await signIn("placeholder-keep", {
+			sub: "keeps-email",
+			email: "keeps-email@test.com",
+			email_verified: true,
+		});
+		const second = await signIn("placeholder-keep", { sub: "keeps-email" });
+
+		expect(second.user?.id).toBe(first.user?.id);
+		expect(second.user?.email).toBe("keeps-email@test.com");
+	});
+
+	it("replaces the placeholder once the provider sends an email", async () => {
+		const { register, signIn } = await instance({ placeholderEmail: true });
+		await register("placeholder-replace");
+
+		const first = await signIn("placeholder-replace", {
+			sub: "gets-mailbox",
+		});
+		const second = await signIn("placeholder-replace", {
+			sub: "gets-mailbox",
+			email: "gets-mailbox@test.com",
+		});
+
+		expect(first.user?.email).toBe(
+			"gets-mailbox@sso-placeholder-replace.placeholder.invalid",
+		);
+		expect(second.user?.id).toBe(first.user?.id);
+		expect(second.user?.email).toBe("gets-mailbox@test.com");
+	});
+});
