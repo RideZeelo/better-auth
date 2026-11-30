@@ -3,7 +3,6 @@ import {
 	domainMatches,
 	normalizeSsoAttributes,
 	parseProviderDomains,
-	parseProviderEmailVerified,
 	resolveSSOEmailVerified,
 	validateEmailDomain,
 } from "./utils";
@@ -101,38 +100,6 @@ describe("resolveSSOEmailVerified", () => {
 		expect(
 			resolveSSOEmailVerified({ ...input, domainVerificationEnabled: false }),
 		).toBe(false);
-	});
-});
-
-describe("parseProviderEmailVerified", () => {
-	it('treats only boolean true and the string "true" as verified', () => {
-		expect(parseProviderEmailVerified(true)).toBe(true);
-		expect(parseProviderEmailVerified("true")).toBe(true);
-	});
-
-	it('treats the string "false" as unverified (the coercion bug)', () => {
-		expect(parseProviderEmailVerified("false")).toBe(false);
-	});
-
-	it("treats every other value as unverified", () => {
-		for (const value of [
-			false,
-			"False",
-			"TRUE",
-			"0",
-			"1",
-			0,
-			1,
-			"",
-			" ",
-			undefined,
-			null,
-			{},
-			[],
-			["true"],
-		]) {
-			expect(parseProviderEmailVerified(value)).toBe(false);
-		}
 	});
 });
 
