@@ -483,6 +483,25 @@ export interface SSOOptions {
 	 */
 	provisionUserOnEveryLogin?: boolean;
 	/**
+	 * Synthesizes an email when an OIDC provider returns no email claim.
+	 *
+	 * `true` uses `createPlaceholderEmail` with the subject as the identifier
+	 * and `sso-{providerId}` as the namespace. A function returns your own
+	 * address, or `null` to reject the sign-in with `missing_user_info`.
+	 *
+	 * An account that already exists for the provider and subject keeps its
+	 * stored email. Placeholder emails are never marked as verified.
+	 *
+	 * @default false
+	 */
+	placeholderEmail?:
+		| boolean
+		| ((input: {
+				providerId: string;
+				accountId: string;
+		  }) => Awaitable<string | null>)
+		| undefined;
+	/**
 	 * Organization provisioning options
 	 */
 	organizationProvisioning?:
