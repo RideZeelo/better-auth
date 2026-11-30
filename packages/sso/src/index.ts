@@ -51,7 +51,9 @@ export {
 
 import type {
 	InferSSOProvider,
+	NormalizedSSOAttributes,
 	OIDCConfig,
+	Organization,
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
 	SAMLSessionRecord,
@@ -72,7 +74,9 @@ import { safeJsonParse } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
 export type {
+	NormalizedSSOAttributes,
 	OIDCConfig,
+	Organization,
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
 	SSOOIDCUserResolutionInput,
