@@ -1595,6 +1595,76 @@ describe("provisionUser should only be called for new users", async () => {
 		);
 		expect(provisionUserFn).not.toHaveBeenCalled();
 	});
+
+	async function signInWhileProvisionUserFails(
+		error: unknown,
+		identity: { email: string; sub: string },
+	) {
+		const { headers } = await signInWithTestUser();
+		await ensurePersistedProvider(headers, "provision-test");
+		const context = await auth.$context;
+		const previousIdentity = oidcIdentity;
+		oidcIdentity = identity;
+		provisionUserFn.mockClear();
+		provisionUserFn.mockRejectedValueOnce(error);
+		try {
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				email: "user@localhost.com",
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true, onSuccess: cookieSetter(signInHeaders) },
+			});
+			const result = await simulateOAuthFlow(res.url, signInHeaders);
+			const user = await context.adapter.findOne<{ id: string }>({
+				model: "user",
+				where: [{ field: "email", value: identity.email }],
+			});
+			const sessions = user
+				? await context.adapter.findMany({
+						model: "session",
+						where: [{ field: "userId", value: user.id }],
+					})
+				: [];
+			return { ...result, sessions };
+		} finally {
+			oidcIdentity = previousIdentity;
+		}
+	}
+
+	it("redirects with an error and removes the session when provisionUser throws", async () => {
+		const { callbackURL, headers, sessions } =
+			await signInWhileProvisionUserFails(new Error("downstream is down"), {
+				email: "provision-failure@localhost.com",
+				sub: "provision-failure-sub",
+			});
+
+		expect(provisionUserFn).toHaveBeenCalledTimes(1);
+		const location = new URL(callbackURL, "http://localhost:3000");
+		expect(location.searchParams.get("error")).toBe("provisioning_failed");
+		expect(location.searchParams.get("error_description")).toBeNull();
+		expect(headers.get("cookie") ?? "").not.toContain("session_token");
+		expect(sessions).toHaveLength(0);
+	});
+
+	it("redirects with the APIError code and message when provisionUser rejects the user", async () => {
+		const { callbackURL, sessions } = await signInWhileProvisionUserFails(
+			APIError.from("FORBIDDEN", {
+				code: "PROFILE_REQUIRED",
+				message: "Your administrator must create your profile",
+			}),
+			{
+				email: "provision-rejected@localhost.com",
+				sub: "provision-rejected-sub",
+			},
+		);
+
+		const location = new URL(callbackURL, "http://localhost:3000");
+		expect(location.searchParams.get("error")).toBe("PROFILE_REQUIRED");
+		expect(location.searchParams.get("error_description")).toBe(
+			"Your administrator must create your profile",
+		);
+		expect(sessions).toHaveLength(0);
+	});
 });
 
 /**

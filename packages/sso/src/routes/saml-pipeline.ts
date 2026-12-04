@@ -13,7 +13,10 @@ import { handleOAuthUserInfo } from "better-auth/oauth2";
 import type { FlowResult } from "samlify/types/src/flow";
 
 import * as constants from "../constants";
-import { assignOrganizationFromProvider } from "../linking";
+import {
+	assignOrganizationFromProvider,
+	runSignInProvisioning,
+} from "../linking";
 import {
 	computeSSOProviderReference,
 	isCurrentSSOProviderReference,
@@ -806,33 +809,48 @@ export async function processSAMLResponse(
 
 	const { session, user } = result.data!;
 
-	// 17. Provision user
-	if (
-		options?.provisionUser &&
-		(result.isRegister || options.provisionUserOnEveryLogin)
-	) {
-		await options.provisionUser({
-			user: user as User & Record<string, any>,
-			userInfo,
-			attributes: normalizeSsoAttributes(attributes),
-			provider,
-		});
-	}
+	// 17-18. Provision user and assign organization
+	const provisioningError = await runSignInProvisioning(
+		ctx as any,
+		session,
+		async () => {
+			if (
+				options?.provisionUser &&
+				(result.isRegister || options.provisionUserOnEveryLogin)
+			) {
+				await options.provisionUser({
+					user: user as User & Record<string, any>,
+					userInfo,
+					attributes: normalizeSsoAttributes(attributes),
+					provider,
+				});
+			}
 
-	// 18. Organization assignment
-	await assignOrganizationFromProvider(ctx as any, {
-		user,
-		profile: {
-			providerType: "saml",
-			providerId,
-			accountId: userInfo.id as string,
-			email: userInfo.email as string,
-			emailVerified: userInfo.emailVerified,
-			rawAttributes: attributes,
+			await assignOrganizationFromProvider(ctx as any, {
+				user,
+				profile: {
+					providerType: "saml",
+					providerId,
+					accountId: userInfo.id as string,
+					email: userInfo.email as string,
+					emailVerified: userInfo.emailVerified,
+					rawAttributes: attributes,
+				},
+				provider,
+				provisioningOptions: options?.organizationProvisioning,
+			});
 		},
-		provider,
-		provisioningOptions: options?.organizationProvisioning,
-	});
+	);
+	if (provisioningError) {
+		throw ctx.redirect(
+			buildSAMLRedirectUrl(errorUrl, {
+				error: provisioningError.error,
+				...(provisioningError.description
+					? { error_description: provisioningError.description }
+					: {}),
+			}),
+		);
+	}
 
 	// 19. Set session cookie
 	if ("accountCookie" in result && result.accountCookie) {
