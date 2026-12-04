@@ -6865,6 +6865,105 @@ describe("SAML provisionUser should only be called for new users", async () => {
 		);
 		expect(provisionUserFn).not.toHaveBeenCalled();
 	});
+
+	it("redirects with an error and removes the session when provisionUser throws", async () => {
+		const failingMockIdP = createMockSAMLIdP(8086, {
+			emailVerifiedClaim: true,
+			email: "provision-failure@failure.example",
+		});
+		await failingMockIdP.start();
+		try {
+			const { headers } = await signInWithTestUser();
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId: "saml-provision-failure",
+					issuer: "http://localhost:8081/api/sso/saml2/idp/metadata",
+					domain: "failure.example",
+					samlConfig: {
+						entryPoint: "http://localhost:8086/api/sso/saml2/idp/post",
+						cert: extractSigningCertificateFromMetadata(idpMetadata),
+						wantAssertionsSigned: false,
+						signatureAlgorithm: "sha256",
+						digestAlgorithm: "sha256",
+						idpMetadata: {
+							entityID: "http://localhost:8081/api/sso/saml2/idp/metadata",
+						},
+						spMetadata: { metadata: spMetadata },
+						identifierFormat:
+							"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+						mapping: { email: "email", emailVerified: "email_verified" },
+					},
+				},
+				headers,
+			});
+			const context = await auth.$context;
+			await context.adapter.update({
+				model: "ssoProvider",
+				where: [{ field: "providerId", value: "saml-provision-failure" }],
+				update: { domainVerified: true },
+			});
+			provisionUserFn.mockClear();
+			provisionUserFn.mockRejectedValueOnce(new Error("downstream is down"));
+
+			const initiation = await auth.api.signInSSO({
+				body: {
+					providerId: "saml-provision-failure",
+					callbackURL: "http://localhost:3000/dashboard",
+				},
+				returnHeaders: true,
+			});
+			let samlResponse: string | undefined;
+			await betterFetch(initiation.response?.url ?? "", {
+				onSuccess: async (responseContext) => {
+					const responseData: unknown = await responseContext.data;
+					if (
+						typeof responseData === "object" &&
+						responseData !== null &&
+						"samlResponse" in responseData &&
+						typeof responseData.samlResponse === "string"
+					) {
+						samlResponse = responseData.samlResponse;
+					}
+				},
+			});
+			if (!samlResponse) {
+				throw new Error("Expected a SAML response from the IdP");
+			}
+			const relayState = new URL(
+				initiation.response?.url ?? "",
+			).searchParams.get("RelayState");
+			const callback = await auth.api.acsEndpoint({
+				method: "POST",
+				body: { SAMLResponse: samlResponse, RelayState: relayState ?? "" },
+				headers: { Cookie: initiation.headers.get("set-cookie") ?? "" },
+				params: { providerId: "saml-provision-failure" },
+				asResponse: true,
+			});
+
+			expect(provisionUserFn).toHaveBeenCalledTimes(1);
+			const location = new URL(
+				callback.headers.get("location") ?? "",
+				"http://localhost:3000",
+			);
+			expect(location.searchParams.get("error")).toBe("provisioning_failed");
+			expect(callback.headers.get("set-cookie") ?? "").not.toContain(
+				"session_token",
+			);
+			const user = await context.adapter.findOne<{ id: string }>({
+				model: "user",
+				where: [{ field: "email", value: "provision-failure@failure.example" }],
+			});
+			expect(user).not.toBeNull();
+			expect(
+				await context.adapter.findMany({
+					model: "session",
+					where: [{ field: "userId", value: user!.id }],
+				}),
+			).toHaveLength(0);
+		} finally {
+			await failingMockIdP.stop();
+		}
+	});
 });
 
 /**

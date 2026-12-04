@@ -42,7 +42,10 @@ import type { BindingContext } from "samlify/types/src/entity";
 import type { RequestInfo } from "samlify/types/src/types";
 import * as z from "zod";
 import * as constants from "../constants";
-import { assignOrganizationFromProvider } from "../linking";
+import {
+	assignOrganizationFromProvider,
+	runSignInProvisioning,
+} from "../linking";
 import type { HydratedOIDCConfig } from "../oidc";
 import {
 	DiscoveryError,
@@ -1879,33 +1882,45 @@ async function handleOIDCCallback(
 	}
 	const { session, user } = linked.data!;
 
-	if (
-		options?.provisionUser &&
-		(linked.isRegister || options.provisionUserOnEveryLogin)
-	) {
-		await options.provisionUser({
-			user,
-			userInfo,
-			attributes: normalizeSsoAttributes(rawProfile ?? userInfo),
-			token: tokenResponse,
-			provider,
-		});
-	}
+	const provisioningError = await runSignInProvisioning(
+		ctx as any,
+		session,
+		async () => {
+			if (
+				options?.provisionUser &&
+				(linked.isRegister || options.provisionUserOnEveryLogin)
+			) {
+				await options.provisionUser({
+					user,
+					userInfo,
+					attributes: normalizeSsoAttributes(rawProfile ?? userInfo),
+					token: tokenResponse,
+					provider,
+				});
+			}
 
-	await assignOrganizationFromProvider(ctx as any, {
-		user,
-		profile: {
-			providerType: "oidc",
-			providerId: provider.providerId,
-			accountId: userInfoId,
-			email: userInfoEmail,
-			emailVerified: Boolean(userInfo.emailVerified),
-			rawAttributes: rawProfile ?? userInfo,
+			await assignOrganizationFromProvider(ctx as any, {
+				user,
+				profile: {
+					providerType: "oidc",
+					providerId: provider.providerId,
+					accountId: userInfoId,
+					email: userInfoEmail,
+					emailVerified: Boolean(userInfo.emailVerified),
+					rawAttributes: rawProfile ?? userInfo,
+				},
+				provider,
+				token: tokenResponse,
+				provisioningOptions: options?.organizationProvisioning,
+			});
 		},
-		provider,
-		token: tokenResponse,
-		provisioningOptions: options?.organizationProvisioning,
-	});
+	);
+	if (provisioningError) {
+		return redirectOIDCError(
+			provisioningError.error,
+			provisioningError.description,
+		);
+	}
 
 	if ("accountCookie" in linked && linked.accountCookie) {
 		await setAccountCookie(ctx, linked.accountCookie);
